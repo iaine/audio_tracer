@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<script src="https://unpkg.com/d3-sankey@0.12.3"></script>
+
+<style>
+body { font-family: Arial; }
+#graph { border:1px solid #ccc; margin-top:10px; }
+#bar { height:20px; width:0; background:green; }
+select, button { margin:4px; }
+</style>
+</head>
+
+<body>
+
+<h2>Audio Pipeline Analyzer</h2>
+
+<input id="dir" placeholder="Select APK directory">
+<button onclick="chooseDir()">Browse Folder</button>
+<button onclick="chooseFile()">Select APK</button>
+<button onclick="scan()">Scan</button>
+<button onclick="exportCSV()">Export CSV</button>
+<button onclick="exportGraphML()">Export GraphML</button>
+
+<div style="background:#eee">
+  <div id="bar"></div>
+</div>
+<div id="progressText"></div>
+
+
+<div style="background:#eee"><div id="bar"></div></div>
+
+<h3>Filters</h3>
+
+Audio:
+<select id="audio" multiple>
+<option>input</option><option>stream</option><option>file</option><option>video</option>
+</select>
+
+MIDI:
+<select id="midi" multiple>
+<option>generative</option><option>playback</option>
+</select>
+
+Model:
+<select id="model" multiple>
+<option>whisper</option><option>speech</option>
+</select>
+
+Vendor:
+<select id="vendor" multiple>
+<option>ffmpeg</option>
+<option>media_pipeline</option>
+<option>asr</option>
+<option>native_audio</option>
+<option>standard_dsp</option>
+</select>
+
+<button onclick="render()">Apply Filters</button>
+<button onclick="clearFilters()">Clear Filters</button>
+
+<h3>Summary</h3>
+<div id="summary"></div>
+
+<h3>Legend</h3>
+<div id="legend"></div>
+
+<div id="graph"></div>
+
+<script>
+
+  // ----- progress bar -----
+function updateProgress(done, total){
+  let pct = Math.floor((done / total) * 100);
+  document.getElementById("bar").style.width = pct + "%";
+  document.getElementById("progressText").innerText = pct + "%";
+}
+
+// ✅ Choose directory
+async function chooseDir(){
+  let dir = await window.pywebview.api.choose_directory();
+  if(dir){
+    document.getElementById("dir").value = dir;
+  }
+}
+
+// ✅ Choose single file
+async function chooseFile(){
+  let file = await window.pywebview.api.choose_file();
+  if(file){
+    document.getElementById("dir").value = file;
+  }
+}
+
+let RAW = [];
+
+// ----- helpers -----
+function getSel(id){
+  return Array.from(document.getElementById(id).selectedOptions).map(o=>o.value);
+}
+
+function clearFilters(){
+  ["audio","midi","model","vendor"].forEach(id=>{
+    let el=document.getElementById(id);
+    for(let o of el.options) o.selected=false;
+  });
+  render();
+}
+
+// ----- colours -----
+function getColor(name){
+
+  let base = name.split("::").pop();
+
+  if(base==="video") return "#888";
+  if(base.startsWith("audio:")) return "#1f77b4";
+  if(base.startsWith("model:")) return "#9467bd";
+  if(base.startsWith("dsp:")) return "#2ca02c";
+  if(base==="JNI") return "#d62728";
+
+  if(base.startsWith("vendor:")){
+
+    let v = base.split(":")[1];
+
+    // ✅ prioritise dominant vendor
+    if(v.includes("ffmpeg")) return "#ff5722";
+    if(v.includes("bytedance")) return "#03a9f4";
+    if(v.includes("asr")) return "#9c27b0";
+    if(v.includes("tensorflow")) return "#4caf50";
+
+    return "#607d8b";
+  }
+
+  return "#999";
+}
+
+// ----- scan -----
+async function scan(){
+
+  let path = document.getElementById("dir").value;
+
+  if(!path){
+    alert("Please select a directory or APK");
+    return;
+  }
+
+  RAW = JSON.parse(await window.pywebview.api.scan(path));
+  render();
+}
+
+// ----- render -----
+function render(){
+
+  let F_AUDIO = getSel("audio");
+  let F_MODEL = getSel("model");
+  let F_MIDI = getSel("midi");
+  let F_VENDOR = getSel("vendor");
+
+  let nodes=[], links=[], idx={};
+
+  function add(name){
+    if(!(name in idx)){
+      idx[name] = nodes.length;
+      nodes.push({name:name});
+    }
+    return idx[name];
+  }
+
+  RAW.forEach(app=>{
+
+    let appNode = add(app.app);
+
+    app.nodes.forEach(n=>{
+
+      if(F_AUDIO.length && (!n.audio_type || !F_AUDIO.includes(n.audio_type))) return;
+      if(F_MODEL.length && (!n.model || !F_MODEL.includes(n.model))) return;
+      if(F_MIDI.length && (!n.midi || !F_MIDI.includes(n.midi))) return;
+      if(F_VENDOR.length){
+        if(!n.vendor) return;
+
+        let matches = F_VENDOR.some(v => n.vendor.includes(v));
+        if(!matches) return;
+      }
+
+      let prev = appNode;
+
+      // audio
+      if(n.audio_type){
+        let at = add(app.app + "::audio:" + n.audio_type);
+        links.push({source:prev,target:at,value:n.weight});
+        prev = at;
+      }
+
+      // model
+      if(n.model){
+        let mod = add(app.app + "::model:" + n.model);
+        links.push({source:prev,target:mod,value:n.weight});
+        prev = mod;
+      }
+
+      // dsp
+      if(n.dsp.length){
+        let dsp = add("dsp:" + n.dsp.join("+"));
+        links.push({source:prev,target:dsp,value:n.weight});
+        prev = dsp;
+      }
+
+      // vendor layer
+      if(n.vendor){
+        /*l/*et v = add("vendor:" + n.vendor);
+        links.push({source:prev,target:v,value:n.weight});
+        prev = v;*/
+        let vendors = n.vendor.split("+");
+
+        vendors.forEach(vName=>{
+          let v = add("vendor:" + vName);
+          links.push({source:prev,target:v,value:n.weight / vendors.length});
+        });
+
+
+      }
+
+      if(n.jni){
+        let j = add("JNI");
+        links.push({source:prev,target:j,value:n.weight});
+      }
+
+    });
+
+  });
+
+  drawGraph(nodes, links);
+  updateSummary();
+}
+
+// ----- graph -----
+function drawGraph(nodes, links){
+
+  document.getElementById("graph").innerHTML="";
+
+  let height = Math.max(600, nodes.length*15);
+
+  let svg=d3.select("#graph")
+    .append("svg")
+    .attr("width",1200)
+    .attr("height",height);
+
+  let gMain=svg.append("g");
+
+  svg.call(d3.zoom().on("zoom",(e)=>{
+    gMain.attr("transform", e.transform);
+  }));
+
+  let sankey=d3.sankey()
+    .nodeWidth(20)
+    .nodePadding(25)
+    .extent([[1,1],[1199,height-1]]);
+
+  let graph=sankey({
+    nodes:nodes.map(d=>({...d})),
+    links:links.map(d=>({...d}))
+  });
+
+  let link=gMain.append("g")
+    .selectAll("path")
+    .data(graph.links)
+    .join("path")
+    .attr("d",d3.sankeyLinkHorizontal())
+    .attr("stroke",d=>getColor(d.source.name))
+    .attr("stroke-width",d=>Math.max(1,d.width))
+    .attr("fill","none")
+    .attr("stroke-opacity",0.3);
+
+  function highlight(name){
+    link.attr("stroke-opacity", d =>
+      (d.source.name===name || d.target.name===name) ? 0.9 : 0.05
+    );
+  }
+
+  let node=gMain.append("g")
+    .selectAll("rect")
+    .data(graph.nodes)
+    .join("rect")
+    .attr("x",d=>d.x0)
+    .attr("y",d=>d.y0)
+    .attr("width",d=>d.x1-d.x0)
+    .attr("height",d=>d.y1-d.y0)
+    .attr("fill",d=>getColor(d.name))
+    .on("click",(e,d)=>highlight(d.name));
+
+  //node.append("title").text(d=>d.name);
+  node.append("title")
+  .text(d => {
+
+    let name = d.name.split("::").pop();
+
+    if(name.startsWith("vendor:")){
+      let list = name.split(":")[1].split("+");
+      return "Vendors:\n" + list.join("\n");
+    }
+
+    return name;
+  });
+
+  gMain.append("g")
+    .selectAll("text")
+    .data(graph.nodes)
+    .join("text")
+    .attr("x",d=>d.x0-6)
+    .attr("y",d=>(d.y0+d.y1)/2)
+    .attr("text-anchor","end")
+    .text(d=>d.name.split("::").pop())
+    .filter(d=>d.x0<600)
+    .attr("x",d=>d.x1+6)
+    .attr("text-anchor","start");
+}
+
+// ----- summary -----
+function updateSummary(){
+
+  let models=new Set();
+  let vendors=new Set();
+
+  RAW.forEach(app=>{
+    app.nodes.forEach(n=>{
+      if(n.model) models.add(n.model);
+      if(n.vendor) vendors.add(n.vendor);
+    });
+  });
+
+  document.getElementById("summary").innerHTML =
+    `Apps: ${RAW.length}<br>
+     Models: ${Array.from(models).join(", ")}<br>
+     Vendors: ${Array.from(vendors).join(", ")}`;
+}
+
+// ----- exports -----
+function exportCSV(){
+
+  let rows=["app,audio,model,dsp,vendor,weight"];
+
+  RAW.forEach(app=>{
+    app.nodes.forEach(n=>{
+      rows.push(
+        `${app.app},${n.audio_type},${n.model},${n.dsp.join("|")},${n.vendor},${n.weight}`
+      );
+    });
+  });
+
+  download("data.csv", rows.join("\n"));
+}
+
+function exportGraphML(){
+
+  let xml='<?xml version="1.0" encoding="UTF-8"?><graphml><graph edgedefault="directed">';
+
+  RAW.forEach(app=>{
+    xml+=`<node id="${app.app}"/>`;
+  });
+
+  xml+='</graph></graphml>';
+
+  download("graph.graphml", xml);
+}
+
+function download(name, content){
+  let a=document.createElement("a");
+  a.href="data:text/plain;charset=utf-8,"+encodeURIComponent(content);
+  a.download=name;
+  a.click();
+}
+
+// ----- legend -----
+(function(){
+  let legend=[
+    ["Audio","#1f77b4"],
+    ["Model","#9467bd"],
+    ["DSP","#2ca02c"],
+    ["Vendor","#607d8b"],
+    ["JNI","#d62728"]
+  ];
+
+  let html="";
+  legend.forEach(i=>{
+    html+=`<div style="display:flex">
+      <div style="width:12px;height:12px;background:${i[1]}"></div>${i[0]}
+    </div>`;
+  });
+
+  document.getElementById("legend").innerHTML=html;
+})();
+
+</script>
+
+</body>
+</html>
